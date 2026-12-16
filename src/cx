@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -e
+
+PROJECT_DIR="$PWD"
+while [[ "$PROJECT_DIR" != "/" && ! -f "$PROJECT_DIR/CMakeLists.txt" ]]; do
+    PROJECT_DIR="$(dirname "$PROJECT_DIR")"
+done
+
+if [[ ! -f "$PROJECT_DIR/CMakeLists.txt" ]]; then
+    echo "CMakeLists.txt not found" >&2
+    exit 1
+fi
+
+BUILD_DIR="$PROJECT_DIR/build"
+QUERY_DIR="$BUILD_DIR/.cmake/api/v1/query"
+mkdir -p "$QUERY_DIR"
+touch "$QUERY_DIR/codemodel-v2"
+
+CMAKE_ARGS=(-S "$PROJECT_DIR" -B "$BUILD_DIR")
+if command -v ninja >/dev/null 2>&1 && [[ ! -f "$BUILD_DIR/CMakeCache.txt" ]]; then
+    CMAKE_ARGS+=(-G Ninja)
+fi
+
+cmake "${CMAKE_ARGS[@]}" >/dev/null
+cmake --build "$BUILD_DIR" -j"$(nproc 2>/dev/null || echo 4)" >/dev/null
+
+TARGET_BIN=$(python3 - "$BUILD_DIR" << 'EOF'
+import sys, json, glob, os
+
+build_dir = sys.argv[1]
+reply_dir = os.path.join(build_dir, ".cmake", "api", "v1", "reply")
+codemodel_files = sorted(glob.glob(os.path.join(reply_dir, "codemodel-v2-*.json")))
+
+if not codemodel_files:
+    sys.exit(0)
+
+with open(codemodel_files[-1], "r", encoding="utf-8") as f:
+    cm = json.load(f)
+
+executables = []
+for cfg in cm.get("configurations", []):
+    for t in cfg.get("targets", []):
+        t_file = os.path.join(reply_dir, t["jsonFile"])
+        if os.path.exists(t_file):
+            with open(t_file, "r", encoding="utf-8") as tf:
+                tdata = json.load(tf)
+                if tdata.get("type") == "EXECUTABLE" and "_deps" not in tdata.get("paths", {}).get("build", ""):
+                    artifacts = tdata.get("artifacts", [])
+                    if artifacts:
+                        executables.append(os.path.join(build_dir, artifacts[0]["path"]))
+
+if executables:
+    print(executables[0])
+EOF
+)
+
+if [[ -z "$TARGET_BIN" || ! -x "$TARGET_BIN" ]]; then
+    PROJECT_NAME=$(grep -iE '^\s*project\s*\(' "$PROJECT_DIR/CMakeLists.txt" | sed -E 's/.*project\s*\(\s*([a-zA-Z0-9_-]+).*/\1/i' | head -n 1)
+    TARGET_NAME=$(grep -iE '^\s*add_executable\s*\(' "$PROJECT_DIR/CMakeLists.txt" | sed -E 's/.*add_executable\s*\(\s*([^\s\)]+).*/\1/i' | head -n 1)
+    TARGET_NAME="${TARGET_NAME/\$\{PROJECT_NAME\}/$PROJECT_NAME}"
+    TARGET_NAME="${TARGET_NAME/\$PROJECT_NAME/$PROJECT_NAME}"
+    TARGET_BIN=$(find "$BUILD_DIR" -maxdepth 3 -type f -executable -name "$TARGET_NAME" | head -n 1)
+fi
+
+if [[ -z "$TARGET_BIN" || ! -x "$TARGET_BIN" ]]; then
+    echo "Executable target not found" >&2
+    exit 1
+fi
+
+cd "$PROJECT_DIR"
+exec "$TARGET_BIN" "$@"
