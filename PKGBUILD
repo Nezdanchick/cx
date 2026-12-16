@@ -6,7 +6,7 @@ arch=('any')
 license=('MIT')
 depends=('bash' 'cmake' 'python')
 optdepends=('ninja: faster builds')
-source=('scripts/cx')
+source=('cx')
 sha256sums=('SKIP')
 
 package() {
